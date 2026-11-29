@@ -1,132 +1,115 @@
-# Investigation: Salesforce Dynamic Form Error Styling vs Figma
+# Story 3223006 – Manual Defer Validation of 29 Clientlibs
 
-**Ticket:** AB#3275237 — FS | Investigation + Fix on error message from Salesforce mismatch to Figma expectation
-**Author:** Arkaprava Majumder
-**PRs:** #35129 (→ `development`, merged) · #35133 (→ `release`)
-**File changed:** `ui.apps/src/main/content/jcr_root/apps/deg/clientlibs/clientlib-site/css/auth-dynamic-forms.css`
+**Date:** 2026-11-30 · **Author:** Arkaprava Majumder · **Baseline:** #2719316, commit `08da3cc7`
 
----
+## Summary
 
-## 1. Summary
+Of the 29 clientlibs that #2719316 flagged as ordered-defer candidates, **13 are confirmed safe to defer**. **5 could not be tested** because no live page renders them. **11 are excluded**: their versions are not loaded on live pages, or a dependency makes deferring them unsafe or ineffective.
 
-The error state of the Salesforce dynamic forms (Request a Quote / Request a Price) did not match the Figma design. The required-field marker and the error message, icon and field border all differed.
+| Outcome | Count |
+| --- | --- |
+| Defer OK (confirmed by regression) | 13 |
+| Not testable (no live page renders it) | 5 |
+| Excluded (version mismatch or dependency) | 11 |
+| **Total reviewed** | **29** |
 
-The form **HTML markup and validation JS are owned and delivered by the Salesforce team**. The Cat team owns **only the CSS** (clientlib-site). So the fix was done **entirely in CSS on the Cat side**. No markup or JS changes were made or needed.
+Defer can't be switched on yet: the Granite clientlib template drops `defer`. The implementation story needs a Sling Model and a custom clientlib template, and the architect has to approve that approach.
 
----
+## Background and scope
 
-## 2. Ownership
+Story #2719316 statically classified 69 directly included clientlib categories at commit `08da3cc7` into three groups: 29 can use ordered defer, 36 must stay synchronous, and 4 are stale or author-only. That analysis could not prove how the rendered page behaves: inline scripts, author-configured HTML, experience fragments, analytics timing and live usage.
 
-| Layer | Owner | Can Cat team change it? |
-|---|---|---|
-| Form HTML (fields, labels, error label elements) | Salesforce team | ❌ No |
-| Validation JS (`validateSubmit`, v3 jQuery Validate, v4 inline toggle) | Salesforce team | ❌ No |
-| Error message text ("Field is required") | Salesforce team / authored content | ❌ No |
-| Styling (`auth-dynamic-forms.css`, clientlib-site) | Cat team | ✅ Yes |
+This story checks each of the 29 against real rendered pages on authorqa (`wcmmode=disabled`) and records a decision with its evidence. The 40 non-candidates are out of scope, except where one of them embeds or depends on a candidate.
 
----
+## Method
 
-## 3. Current vs Expected (Figma)
+Each category went through the same four steps.
 
-| Element | Current (before fix) | Figma expectation |
-|---|---|---|
-| Required marker | Red `*` after label | Grey `(required)` text after label |
-| Error message | ⚠ triangle icon + "Field is required" | Red text, no leading icon |
-| Invalid field border | Default grey | 2px red border |
-| Invalid field icon | None | Red diamond "!" icon inside field, right-aligned |
-| Select (invalid) | Default | Red border + icon left of the chevron |
-| Focus on invalid field | Browser/site focus glow | Red border, no glow |
+1. **Category to clientlib.** Looked up the category in `dumplibs.html` and CRXDE to find its clientlib folder, then the component that owns it. The component path minus `/apps/` is the resource type.
+2. **Clientlib to pages.** Ran Query Builder in the authorqa console to list every page using that resource type, across `/content/catdotcom` and `/content/experience-fragments`. Then fetched each page's rendered HTML and kept only pages that actually output the clientlib's `<script>`. A component can be on a page without rendering its script, for example when nothing is authored.
+3. **Code check.** Read the clientlib's `js.txt` and JS files for code that runs immediately, globals it creates, inline `<script>` blocks in the HTL that call into it, analytics calls (`dataLayer`, `_satellite`, GA helpers), and reverse `dependencies`/`embed` from synchronous categories.
+4. **Defer regression.** In Edge DevTools Local Overrides, added `defer` to the category's `<script>` tag and reloaded. Compared against the unmodified page: console errors, the component's feature working, analytics calls in the Network tab, layout shift, and mobile width.
 
----
+**Decision rules**
+- **Defer OK:** step 4 showed no regression.
+- **Not testable:** step 2 found no live page rendering the script.
+- **Excluded:** the version is not what live pages load, or a sync category embeds or depends on it.
 
-## 4. Findings (from DevTools)
+### Page lookup query (authorqa console)
 
-### 4.1 Markup (Salesforce-rendered)
-```html
-<div class="col-xs-12">
-  <label for="lastName">Last Name <span class="red">*</span></label>
-  <input type="text" id="lastName" class="required" onblur="validateSubmit(event)">
-  <label id="error-msg-lastName-required" class="error" style="display: block;">Field is required</label>
-  <label id="error-msg-lastName-invalidChar" style="display: none;">Enter a valid last name.</label>
-</div>
+```js
+const base = '<component folder resource type>/';      // e.g. deg/components/.../productBanners/
+const marker = '<clientlib path fragment>';            // e.g. productBanners/v2/productBanners/clientlibs
+const d = await (await fetch(`/bin/querybuilder.json?path=/content/catdotcom/en_US&property=sling:resourceType&property.value=${encodeURIComponent(base + '%')}&property.operation=like&p.limit=-1&p.hits=selective&p.properties=jcr:path%20sling:resourceType`)).json();
+const m = {};
+d.hits.forEach(h => (m[h['sling:resourceType']] ||= new Set()).add(h['jcr:path'].split('/jcr:content')[0]));
+Object.entries(m).forEach(([rt, p]) => console.log(rt, p.size));
+const pages = [...new Set(Object.values(m).flatMap(s => [...s]))];
+const found = [];
+for (const p of pages) {
+  if (found.length >= 5) break;
+  const html = await (await fetch(p + '.html?wcmmode=disabled')).text();
+  if (html.includes(marker)) found.push(location.origin + p + '.html?wcmmode=disabled');
+}
+console.log(found.join('\n') || 'No page loads this clientlib');
 ```
 
-- The required marker is a `<span class="red">*</span>` inside the label.
-- Error labels are siblings of the input in the same `.col-xs-12`.
-- No class or `aria-invalid` is added to the invalid **input** in the v4 validator. Only the error label's inline `display` changes.
-- The invalid-character label has **no `.error` class**.
+## Results
 
-### 4.2 Two validator variants
-- **v4:** toggles inline `style="display: block | none"` on pre-rendered `error-msg-*` labels.
-- **v3 (`auth-dynamic-forms-v3.js`, jQuery Validate):** inserts `<label class="error">` dynamically (no inline style when visible, `display: none` when cleared) and sets `aria-invalid="true"` on the input.
+Totals: 13 Defer OK, 5 Not testable, 11 Excluded.
 
-The CSS has to work for **both** without relying on JS changes.
+| # | Category (short name) | Decision | Test pages | Evidence / condition |
+| --- | --- | --- | --- | --- |
+| 1 | product.chat.v2 |  |  |  |
+| 2 | product.chat.v3 |  |  |  |
+| 3 | product.chat.v4 |  |  |  |
+| 4 | productShoppingTools.v3 |  |  | Reads Product Hero globals; Product Hero must stay sync |
+| 5 | productShoppingTools.v4 |  |  | Reads Product Hero globals; Product Hero must stay sync |
+| 6 | apps.deg.consumer |  |  |  |
+| 7 | authorable.attachmentCampaign |  |  |  |
+| 8 | authorable.bcpAttachments |  |  |  |
+| 9 | product.dockingbar |  |  |  |
+| 10 | productdockingbar.v1 |  | pneumatic-rollers | Inline `saveReference()` runs on click only; needs jQuery (sync) and `compareGASubmit()` loaded before click |
+| 11 | productGallery.v1 |  |  |  |
+| 12 | productGallery.v2 |  |  |  |
+| 13 | productVirtualTour.v2 |  |  |  |
+| 14 | internalproductcomparison |  |  |  |
+| 15 | pdpCompatibleProducts.v2 |  |  |  |
+| 16 | subfamily.productlist.v1 |  |  |  |
+| 17 | subfamily.productlist.v2 |  |  |  |
+| 18 | productDetailOffers.v1 |  |  |  |
+| 19 | productDetailOffers.v2 |  |  |  |
+| 20 | non-pim.productBanners.v1 | Excluded | — | 21,611 pages use unversioned `productBanners/productBanners`, which renders the **v2** clientlib; no page loads v1 |
+| 21 | benefitsAndFeatures.v2 |  |  |  |
+| 22 | productBenefits.v1 |  |  |  |
+| 23 | productBenefits.v2 |  |  |  |
+| 24 | productDetailsSpecification.nonPim.v1 |  |  |  |
+| 25 | productOverview.v2 |  |  |  |
+| 26 | productOverview.v3 |  |  |  |
+| 27 | productOverview.v4 |  |  |  |
+| 28 | productSecondaryContentCards.v1 |  |  |  |
+| 29 | productTechnology.v2 |  |  |  |
 
-### 4.3 AEM clientlib minifier issue
-An SVG icon embedded as a URL-encoded data URI broke after minification. The minifier **strips spaces inside the URL string** (`<svg xmlns=…` → `<svgxmlns=…`), which makes the SVG invalid. Fixed by switching to a **base64** data URI.
+## Key findings
 
----
+1. **Granite ignores `defer`.** `/libs/granite/sightly/templates/clientlib.html` outputs a plain `<script src>` even when `defer=true` is passed (confirmed on `productdockingbar.v1`). Core Components' clientlib template is not installed on this instance, and referencing it blanks the page. No defer mechanism exists in the current stack.
+2. **Version mismatch.** Several listed versions are not what live pages load. Pages use an unversioned wrapper component whose HTL includes a newer clientlib (e.g. `productBanners` loads v2, not v1). Newer versions such as `productBanners.v2` are not among the 69 categories in #2719316, so the static scan missed them.
+3. **Component present does not mean clientlib loaded.** Many components only render their `<script>` when content is authored. Page lists must be filtered by rendered HTML, not just resource type.
+4. **Experience fragments.** Some components load through XFs, which the static scan did not cover.
+5. **Testing method.** Saved-HTML overrides on author break (stale CSRF/CSP tokens, large files). Local Overrides with a fresh response, or request interception, is needed for reliable regression.
 
-## 5. Solution (CSS only)
+## Next step: implementation story
 
-All rules are scoped to `.auth .auth-dynamic-forms` so they apply only to the Salesforce dynamic forms.
+Add defer support without changing the Granite template, so the rest of the site is unaffected.
 
-### 5.1 Detecting the error state without JS hooks
-The error state is detected from the **visible error label** in the same field container, using `:has()`:
+1. **Sling Model `DeferClientLib`** (core bundle): takes `categories`, calls `HtmlLibraryManager.writeJsInclude(...)` (same API as Granite, so proxy path, minification, hash and de-duplication stay the same), and adds `defer` to the returned `<script>` tags.
+2. **Clientlib template** `/apps/deg/sightly/templates/clientlib-defer.html` exposing a `js` template that renders the model's output.
+3. **Switch only the 13 approved components** from Granite's `clientlib.js` call to the new template. CSS stays on Granite.
+4. **Carry the per-category conditions** from the Results table (e.g. Product Hero stays sync; inline init moved to `DOMContentLoaded` where needed).
+5. **Verify** on the test pages: `defer` present in view-source, no duplicate loads in the Network tab, no new console errors, analytics unchanged.
 
-```css
-.col-xs-12:has(> label:is(.error, [id^="error-msg-"]):not([style*="none"]))
-```
-
-- Covers v4 (inline toggle) and v3 (dynamically inserted `label.error`).
-- Covers both `required` and `invalidChar` messages.
-- Doesn't depend on the exact `display: block` value.
-
-A fallback `[aria-invalid="true"]` selector covers v3 when the error label is placed outside the container.
-
-### 5.2 What the CSS does
-1. **Error text:** red (`#c52320`), legacy triangle icon hidden (`label.error::before`).
-2. **Invalid input/textarea:** 2px red border (`#de2222`) and a red diamond icon (base64 SVG) on the right.
-3. **Invalid select:** same border, with the icon placed left of the chevron.
-4. **Focus when invalid:** red border kept; default glow removed.
-5. **Required marker:** the `*` is visually hidden (`font-size: 0`) and replaced with grey `(required)` via `::after`, scoped to English pages with `:lang(en)`.
-6. Checkbox, radio and hidden inputs are excluded from the error icon.
-
----
-
-## 6. Limitations (because only CSS can be changed)
-
-| Limitation | Impact | Needs |
-|---|---|---|
-| `(required)` text is in CSS | Can't be translated; scoped to `:lang(en)`, so other locales keep `*` | Salesforce markup change or i18n string in HTML |
-| Error message copy ("Field is required" vs Figma "This field is required.") | Can't change text from CSS | Salesforce / content update |
-| Error state detected via `:has()` and inline style | Depends on current markup structure; needs Chrome 105+, Safari 15.4+, Firefox 121+ | Salesforce JS adding `aria-invalid` / an error class on the field |
-| v4 inputs have no `aria-invalid` / `aria-describedby` | Screen readers don't announce the error state | Salesforce JS / markup change |
-
----
-
-## 7. Recommendations for the Salesforce team
-
-To make this robust, accessible and localizable, the Salesforce team could:
-
-1. Set `aria-invalid="true|false"` on the input when validation runs (v4).
-2. Add `aria-describedby="error-msg-<field>-required"` on each input.
-3. Render the required marker as translatable text (for example `<span class="required-text">(required)</span>`) instead of `*`.
-4. Update error message copy to match Figma, if required.
-
-Once 1 and 3 are done, the Cat CSS can be simplified to use `[aria-invalid="true"]` and drop the `:has()` and `::after` workarounds.
-
----
-
-## 8. Testing checklist
-
-- [ ] v4 form: submit empty → red border, icon and red error text on all required fields
-- [ ] v4 form: invalid characters → same error styling
-- [ ] v3 form (jQuery Validate): submit empty → error styling applies
-- [ ] Fill the fields → error styling clears
-- [ ] Select dropdown: icon and chevron both visible in error state
-- [ ] Checkbox ("no business name"): no error icon
-- [ ] Focus on invalid field: red border, no glow
-- [ ] English page: `(required)` shown and baseline-aligned with label
-- [ ] Non-English page: `*` still shown
-- [ ] Author and publish (QA) both verified after clientlib minification
+**Open items**
+- Architect sign-off on the Sling Model + template approach (story tagged `needsArchitectValidation`).
+- Re-test the 5 untestable categories once pages render them, or retire them as stale.
+- Decide whether newer versions not in the original 69 (e.g. `productBanners.v2`) get their own review.
+- Fix the Figure 1 caption in the #2719316 doc (`3fb3f63` vs baseline `08da3cc7`).
